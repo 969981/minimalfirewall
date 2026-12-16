@@ -1296,6 +1296,31 @@ namespace MinimalFirewall
         {
             if (pending == null) return;
             activityLogger.LogDebug($"Processing Pending Connection for '{pending.AppPath}'. Decision: {decision}, Duration: {duration}, Trust Publisher: {trustPublisher}");
+            if (decision != "Ignore" && SystemIcmpv6Rule.AppliesTo(pending))
+            {
+                // Keep the notification pending until the write finishes. A System-wide
+                // snooze would hide unrelated peers and protocols, even on failure.
+                try
+                {
+                    // Bypass executable validation and general rule replacement for this one pair.
+                    SystemIcmpv6Rule.Apply(pending, decision, duration,
+                        rule => CreateSingleAdvancedRule(rule, rule.InterfaceTypes, rule.IcmpTypesAndCodes, requireExactRule: true),
+                        _temporaryRuleManager, SetupRuleTimer, name => FirewallRuleService.DeleteRulesByName([name]));
+                    _dataService.InvalidateRuleCache();
+                }
+                catch (Exception ex)
+                {
+                    SafeShowMessageBox($"Could not apply the System ICMPv6 decision.\n\n{ex.Message}",
+                        "Minimal Firewall", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    throw;
+                }
+                finally
+                {
+                    eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                }
+                return;
+            }
+
             var shortSnoozeDuration = TimeSpan.FromSeconds(10);
             var longSnoozeDuration = TimeSpan.FromMinutes(2);
             // Never widen a local-network-only decision by trusting the publisher.
@@ -1414,6 +1439,7 @@ namespace MinimalFirewall
                         ruleRemoved = true;
 
                         _temporaryRuleManager.Remove(ruleName);
+                        _dataService.InvalidateRuleCache();
 
                         activityLogger.LogDebug(
                             $"Temporary rule {ruleName} expired and was removed.");
@@ -1430,19 +1456,10 @@ namespace MinimalFirewall
                     }
                     finally
                     {
-                        if (_temporaryRuleTimers.TryGetValue(
-                                ruleName,
-                                out var registeredTimer) &&
-                            ReferenceEquals(registeredTimer, newTimer) &&
-                            _temporaryRuleTimers.TryRemove(
-                                ruleName,
-                                out var removedTimer))
+                        if (newTimer != null)
                         {
-                            removedTimer.Dispose();
-                        }
-                        else
-                        {
-                            newTimer?.Dispose();
+                            _temporaryRuleTimers.TryRemove(new KeyValuePair<string, System.Threading.Timer>(ruleName, newTimer));
+                            newTimer.Dispose();
                         }
 
                         if (!ruleRemoved)
@@ -1454,17 +1471,28 @@ namespace MinimalFirewall
                     }
                 },
                 null,
-                duration,
+                Timeout.InfiniteTimeSpan,
                 Timeout.InfiniteTimeSpan);
 
-            _temporaryRuleTimers.AddOrUpdate(
-                ruleName,
-                newTimer,
-                (_, previousTimer) =>
-                {
-                    previousTimer.Dispose();
-                    return newTimer;
-                });
+            try
+            {
+                _temporaryRuleTimers.AddOrUpdate(
+                    ruleName,
+                    newTimer,
+                    (_, previousTimer) =>
+                    {
+                        previousTimer.Dispose();
+                        return newTimer;
+                    });
+                if (!newTimer.Change(duration, Timeout.InfiniteTimeSpan))
+                    throw new InvalidOperationException($"Could not start timer for temporary firewall rule '{ruleName}'.");
+            }
+            catch
+            {
+                _temporaryRuleTimers.TryRemove(new KeyValuePair<string, System.Threading.Timer>(ruleName, newTimer));
+                newTimer.Dispose();
+                throw;
+            }
         }
 
         private void CreateTemporaryAllowRule(string appPath, string serviceName, string direction, TimeSpan duration)
@@ -1786,14 +1814,16 @@ namespace MinimalFirewall
             }
         }
 
-        private void CreateSingleAdvancedRule(AdvancedRuleViewModel vm, string interfaceTypes, string icmpTypesAndCodes)
+        private void CreateSingleAdvancedRule(AdvancedRuleViewModel vm, string interfaceTypes, string icmpTypesAndCodes,
+            bool requireExactRule = false)
         {
+            requireExactRule |= vm.Type == RuleType.Wildcard;
             activityLogger.LogDebug($"[Rule Debug] Starting creation for rule: {vm.Name}");
 
             if (FwRuleType == null)
             {
                 const string error = "Could not load HNetCfg.FWRule type. Firewall API unavailable.";
-                if (vm.Type == RuleType.Wildcard)
+                if (requireExactRule)
                 {
                     throw new InvalidOperationException(error);
                 }
@@ -1885,7 +1915,7 @@ namespace MinimalFirewall
                 stage = "checking or adding the rule in Windows Firewall";
                 // CreateRule releases the COM object even if it throws.
                 ownershipTransferred = true;
-                FirewallRuleService.CreateRule(firewallRule, requireExactRule: vm.Type == RuleType.Wildcard);
+                FirewallRuleService.CreateRule(firewallRule, requireExactRule);
 
                 activityLogger.LogChange("Advanced Rule Created", vm.Name);
             }
@@ -2249,6 +2279,18 @@ namespace MinimalFirewall
                 NormalizeAny(rule.RemotePorts),
                 NormalizeAny(rule.RemoteAddresses));
 
+        internal static bool IsOrphanedApplication(string? appPath)
+        {
+            if (string.IsNullOrEmpty(appPath) || appPath == "*" || appPath.StartsWith('@') ||
+                PathResolver.IsSystemApplication(appPath))
+                return false;
+
+            string expanded = Environment.ExpandEnvironmentVariables(appPath);
+            return !File.Exists(expanded) &&
+                !expanded.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) &&
+                !expanded.Contains("SystemApps", StringComparison.OrdinalIgnoreCase);
+        }
+
         public async Task<List<string>> CleanUpOrphanedRulesAsync(CancellationToken token, IProgress<int>? progress = null)
         {
             var orphanedRuleNames = new List<string>();
@@ -2300,16 +2342,10 @@ namespace MinimalFirewall
                         break;
                     }
 
-                    string appPath = ApplicationName;
-
-                    if (!string.IsNullOrEmpty(appPath) && appPath != "*" && !appPath.StartsWith('@'))
+                    if (IsOrphanedApplication(ApplicationName))
                     {
-                        string expandedPath = Environment.ExpandEnvironmentVariables(appPath);
-                        if (!File.Exists(expandedPath) && !expandedPath.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) && !expandedPath.Contains("SystemApps", StringComparison.OrdinalIgnoreCase))
-                        {
-                            orphanedRuleNames.Add(Name);
-                            activityLogger.LogDebug($"Found orphaned rule '{Name}' for path: {expandedPath}");
-                        }
+                        orphanedRuleNames.Add(Name);
+                        activityLogger.LogDebug($"Found orphaned rule '{Name}' for path: {ApplicationName}");
                     }
 
                     processed++;
